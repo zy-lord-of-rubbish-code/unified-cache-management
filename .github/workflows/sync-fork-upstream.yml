@@ -1,0 +1,54 @@
+name: Sync fork with upstream
+
+# Keeps this fork's "develop" branch current with zenvior88/unified-cache-management.
+# Runs once a day, or on demand from the Actions tab.
+# If the merge conflicts, the job fails and the fork is left untouched -
+# resolve it locally, then run the workflow again.
+
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 01:00 UTC == 09:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Merge upstream develop
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/zenvior88/unified-cache-management.git
+          git fetch upstream --prune
+
+          if git merge-base --is-ancestor upstream/develop HEAD; then
+            echo "Fork is already up to date with upstream/develop."
+            exit 0
+          fi
+
+          echo "Upstream is ahead, merging:"
+          git log --oneline HEAD..upstream/develop | head -20
+
+          git merge --no-edit upstream/develop
+          git push origin develop
+
+      - name: Report result
+        if: always()
+        run: |
+          git log --oneline -5
+          echo "Fork HEAD: $(git rev-parse --short HEAD)"
