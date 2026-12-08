@@ -50,6 +50,7 @@ CMD_TIMEOUT=0       # 0 = 按规模自动推算
 POLL_INTERVAL=0     # 0 = 按规模自动推算
 START_BATCH=32      # 每批并行拉起多少个 agent
 START_DELAY=1       # 批次之间的间隔秒数
+STOP_AFTER=""       # p1|p2|p3|p4|p5, 空=跑完全部阶段
 RUN_DIR=""
 KEEP_CLUSTER=0
 KEEP_ON_FAILURE=1
@@ -73,6 +74,10 @@ Usage: ./kv-osd-agent-scale-smoke.sh [options]
   --heartbeat N         osd_mon_heartbeat_interval 秒, 默认 5
   --sample-seconds N    资源采样窗口, 默认 5
   --boot-timeout N      单个 OSD 变 up 的超时, 默认 180
+  --start-batch N       每批并行拉起多少个 agent, 默认 32
+  --start-delay N       批次间隔秒数, 默认 1
+  --stop-after P        跑到指定阶段就停: p1|p2|p3|p4|p5
+                        (只建集群不缩容: --stop-after p4 --keep)
   --run-dir DIR         产物目录
   --keep                结束后保留集群(mon 与 agent 都不停)
   --no-keep-on-failure  失败时也清理
@@ -97,6 +102,7 @@ while [[ $# -gt 0 ]]; do
         --cmd-timeout) CMD_TIMEOUT=$2; shift 2 ;;
         --start-batch) START_BATCH=$2; shift 2 ;;
         --start-delay) START_DELAY=$2; shift 2 ;;
+        --stop-after) STOP_AFTER=$2; shift 2 ;;
         --run-dir) RUN_DIR=$2; shift 2 ;;
         --keep) KEEP_CLUSTER=1; shift ;;
         --no-keep-on-failure) KEEP_ON_FAILURE=0; shift ;;
@@ -110,6 +116,10 @@ done
 [[ "$SAMPLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "--sample-seconds must be >= 1" >&2; exit 2; }
 [[ "$BASE_PORT" =~ ^[0-9]+$ ]] || { echo "--base-port must be a port number" >&2; exit 2; }
 [[ "$START_BATCH" =~ ^[1-9][0-9]*$ ]] || { echo "--start-batch must be >= 1" >&2; exit 2; }
+case "$STOP_AFTER" in
+    ""|p1|p2|p3|p4|p5) ;;
+    *) echo "--stop-after must be one of: p1 p2 p3 p4 p5" >&2; exit 2 ;;
+esac
 
 # 端口区间必须在合法范围内: 第 i 个 agent 用 BASE_PORT+i
 if (( BASE_PORT + OSD_COUNT - 1 > 65535 )); then
@@ -219,6 +229,12 @@ preflight() {
     log "kv pool     : $KV_POOL (kvns x $KVNS_COUNT)"
     log "agent lib   : $AGENT_LIB"
     log "daemon      : $DAEMON_BIN"
+    if [[ -n "$STOP_AFTER" ]]; then
+        log "stop after  : $STOP_AFTER"
+        if [[ "$KEEP_CLUSTER" -eq 0 ]]; then
+            log "注意: 指定了 --stop-after 但没加 --keep, 脚本退出时仍会杀掉集群与 agent"
+        fi
+    fi
 }
 
 # ------------------------------- P1 cluster -------------------------------
@@ -982,12 +998,32 @@ final_summary() {
     [[ "$FAIL_COUNT" -eq 0 ]]
 }
 
+# --stop-after 用: 打印汇总后提前收尾
+stop_here() {
+    local rc=0
+    final_summary || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        log "已按 --stop-after=$STOP_AFTER 提前结束 (已完成阶段全部通过)"
+    else
+        log "已按 --stop-after=$STOP_AFTER 提前结束, 但存在失败项"
+    fi
+    return "$rc"
+}
+
 main() {
     preflight
     bootstrap_cluster
+    if [[ "$STOP_AFTER" == "p1" ]]; then stop_here || return $?; return 0; fi
+
     scale_out
+    if [[ "$STOP_AFTER" == "p2" ]]; then stop_here || return $?; return 0; fi
+
     report_kvns
+    if [[ "$STOP_AFTER" == "p3" ]]; then stop_here || return $?; return 0; fi
+
     measure_scale_out
+    if [[ "$STOP_AFTER" == "p4" ]]; then stop_here || return $?; return 0; fi
+
     scale_in
     final_summary
 }
