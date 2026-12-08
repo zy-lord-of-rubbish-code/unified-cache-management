@@ -109,8 +109,9 @@ cd <ceph>/src/agent/tools
 `--run-dir`（默认 `/tmp/kv-osd-agent-scale-<时间戳>`）下：
 
 ```
-report.txt                      PASS/FAIL 清单 + ceph 状态摘录
-metrics.csv                     phase,role,id,pid,rss_kb,cpu_pct,threads,sampled_at
+report.txt                      PASS/FAIL 清单 + ceph 状态摘录 + 资源汇总表
+metrics.csv                     每阶段每角色一行: phase,role,proc_count,
+                                total_rss_mib,total_cpu_pct,avg_rss_mib,sampled_at
 bootstrap.log                   建集群日志
 agent-<i>.log                   第 i 个 agent 的完整日志
 ceph-status-<tag>.txt           ceph -s
@@ -119,6 +120,16 @@ ceph-osd-df-<tag>.txt           osd df tree
 ceph-health-<tag>.txt           health detail
 crush-rules.txt / pools.txt     拓扑快照
 bootstrap_mon_osds.patched.sh   补丁后的 bootstrap 副本
+```
+
+资源只做**整体汇总**，不逐进程记录。`scaleout` / `scalein` 两个阶段各出 agent 与 mon 两行，
+report 里对应一张小表：
+
+```
+---- scaleout 资源占用 ----
+  角色      进程数       合计内存         均值     合计CPU
+  agent     1000   196608.0 MiB      196 MiB    12.35%
+  mon          1     1024.0 MiB     1024 MiB     0.80%
 ```
 
 ## 几个必须知道的设计取舍

@@ -212,7 +212,7 @@ preflight() {
     REPORT="$RUN_DIR/report.txt"
     METRICS="$RUN_DIR/metrics.csv"
     : >"$REPORT"
-    echo "phase,role,id,pid,rss_kb,cpu_pct,threads,sampled_at" >"$METRICS"
+    echo "phase,role,proc_count,total_rss_mib,total_cpu_pct,avg_rss_mib,sampled_at" >"$METRICS"
 
     log "run dir     : $RUN_DIR"
     log "osd count   : $OSD_COUNT"
@@ -714,7 +714,7 @@ scan_procs() {
 
 sample_resources() {  # sample_resources <phase>
     local label=$1
-    local -a roles=() ids=() pids=()
+    local -a roles=() pids=()
 
     local i pid
     for ((i = 0; i < OSD_COUNT; i++)); do
@@ -722,7 +722,6 @@ sample_resources() {  # sample_resources <phase>
         [[ -n "$pid" ]] || continue
         kill -0 "$pid" 2>/dev/null || continue
         roles+=("agent")
-        ids+=("${OSD_IDS[$i]}")
         pids+=("$pid")
     done
 
@@ -730,7 +729,6 @@ sample_resources() {  # sample_resources <phase>
     mon_pids=$(pgrep -x ceph-mon 2>/dev/null || true)
     for pid in $mon_pids; do
         roles+=("mon")
-        ids+=("$pid")
         pids+=("$pid")
     done
 
@@ -743,7 +741,6 @@ sample_resources() {  # sample_resources <phase>
     local key rss threads ticks
     while read -r key rss threads ticks; do
         before[$key.rss]=$rss
-        before[$key.th]=$threads
         before[$key.t]=$ticks
     done < <(scan_procs "${pids[@]}")
 
@@ -751,40 +748,56 @@ sample_resources() {  # sample_resources <phase>
 
     while read -r key rss threads ticks; do
         after[$key.rss]=$rss
-        after[$key.th]=$threads
         after[$key.t]=$ticks
     done < <(scan_procs "${pids[@]}")
 
-    local now_iso total_rss=0 total_pct=0 idx delta pct
-    local k_rss k_th k_t
-    now_iso=$(date +%Y-%m-%dT%H:%M:%S)
-
+    # 只做整体汇总: 按角色(agent / mon)累加, 不逐进程记录
+    local -A cnt=() rss_sum=() pct_sum=()
+    local idx role delta pct k_rss k_t
     for idx in "${!pids[@]}"; do
         pid=${pids[$idx]}
+        role=${roles[$idx]}
         k_rss="${pid}.rss"
-        k_th="${pid}.th"
         k_t="${pid}.t"
         [[ -n "${after[$k_rss]:-}" ]] || continue   # 采样窗口内进程消失
 
         delta=$(( ${after[$k_t]:-0} - ${before[$k_t]:-0} ))
         (( delta < 0 )) && delta=0
-        # 100 倍定点: 避免浮点, 也避免每进程再起一个 awk
+        # 100 倍定点, 避免浮点计算
         pct=$(( delta * 10000 / (CLK_TCK * SAMPLE_SECONDS) ))
 
-        printf '%s,%s,%s,%s,%s,%d.%02d,%s,%s\n' \
-            "$label" "${roles[$idx]}" "${ids[$idx]}" "$pid" \
-            "${after[$k_rss]:-0}" $(( pct / 100 )) $(( pct % 100 )) \
-            "${after[$k_th]:-0}" "$now_iso" >>"$METRICS"
-
-        total_rss=$(( total_rss + ${after[$k_rss]:-0} ))
-        total_pct=$(( total_pct + pct ))
+        cnt[$role]=$(( ${cnt[$role]:-0} + 1 ))
+        rss_sum[$role]=$(( ${rss_sum[$role]:-0} + ${after[$k_rss]:-0} ))
+        pct_sum[$role]=$(( ${pct_sum[$role]:-0} + pct ))
     done
 
-    local total_cpu
-    total_cpu=$(printf '%d.%02d' $(( total_pct / 100 )) $(( total_pct % 100 )))
-    log "$label: 进程数=${#pids[@]} 合计 RSS=$((total_rss / 1024)) MiB 合计 CPU=${total_cpu}%"
-    printf '%s total_pids=%d total_rss_kb=%d total_cpu_pct=%s\n' \
-        "$label" "${#pids[@]}" "$total_rss" "$total_cpu" >>"$REPORT"
+    local now_iso c total_kb total_pct mib_x10 avg_mib
+    now_iso=$(date +%Y-%m-%dT%H:%M:%S)
+
+    {
+        echo "---- $label 资源占用 ----"
+        # 表头用 ASCII: 中文是多字节, printf 按字节补空格会错位
+        printf '  %-6s %6s %14s %10s %9s\n' "role" "procs" "total" "avg" "cpu%"
+    } >>"$REPORT"
+
+    for role in agent mon; do
+        c=${cnt[$role]:-0}
+        (( c > 0 )) || continue
+        total_kb=${rss_sum[$role]:-0}
+        total_pct=${pct_sum[$role]:-0}
+        mib_x10=$(( total_kb * 10 / 1024 ))
+        avg_mib=$(( total_kb / (c * 1024) ))
+
+        printf '  %-6s %8d %10d.%d MiB %7d MiB %6d.%02d%%\n' \
+            "$role" "$c" $(( mib_x10 / 10 )) $(( mib_x10 % 10 )) "$avg_mib" \
+            $(( total_pct / 100 )) $(( total_pct % 100 )) >>"$REPORT"
+
+        printf '%s,%s,%d,%d.%d,%d.%02d,%d,%s\n' \
+            "$label" "$role" "$c" $(( mib_x10 / 10 )) $(( mib_x10 % 10 )) \
+            $(( total_pct / 100 )) $(( total_pct % 100 )) "$avg_mib" "$now_iso" >>"$METRICS"
+
+        log "$label/$role: 进程=${c}, 合计内存=$(( mib_x10 / 10 )).$(( mib_x10 % 10 )) MiB, 均值=${avg_mib} MiB, 合计CPU=$(( total_pct / 100 )).$(printf '%02d' $(( total_pct % 100 )))%"
+    done
 }
 
 collect_ceph_state() {  # collect_ceph_state <tag>
